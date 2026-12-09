@@ -1,6 +1,6 @@
 ---
 name: planet-render
-description: Constructs photorealistic planet and globe renders in Blender from real geospatial data. The workflow covers texture acquisition at 8K-24K from NASA GIBS and AWS Terrarium, VRAM budgeting for the Cycles renderer, a single-axis day/night rig, an analytic atmosphere model, cloud layering, and the choice between Cycles surface clouds and EEVEE volumetric clouds. Apply it when an agent must build or repair a globe shot derived from GIS data, or when an existing planet render appears flat, banded, ghosted, grey, or sticker-like. It does not cover city-scale detail or interactive map browsing.
+description: Constructs photorealistic planet and globe renders in Blender from real geospatial data. The workflow covers texture acquisition at 8K-24K from NASA GIBS and AWS Terrarium, VRAM budgeting for the Cycles renderer, a single-axis day/night rig, an analytic atmosphere model, and soft-surface cloud layering. Apply it when an agent must build or repair a globe shot derived from GIS data, or when an existing planet render appears flat, banded, ghosted, grey, or sticker-like. It does not cover city-scale detail or interactive map browsing.
 ---
 
 # Planet Render
@@ -8,26 +8,9 @@ description: Constructs photorealistic planet and globe renders in Blender from 
 本技能用于在 Blender 中依据真实地理数据构建行星尺度的写实镜头。
 执行者应当先完成以下三项决策，再进入构建流程，因为这三项决策决定了后续所有参数。
 
-## 一、三项前置决策
+## 一、两项前置决策
 
-### 决策一：渲染器与云层方案的组合
-
-Cycles 渲染器无法在行星尺度上渲染体积云，这是渲染算法的限制，不是参数配置问题。
-
-Cycles 依据体积对象的包围盒推导采样步长。地球体积壳的包围盒直径约为 12.74 个场景单位，
-真实云层厚度约为 0.007 个场景单位，二者相差约 1800 倍。
-渲染器需要在单条光线上完成约 10 万个采样步，而 `volume_max_steps` 参数的上限为 1024。
-本项目实测得到：320×180 像素、16 采样的测试帧运行 180 秒仍未完成；
-据此推算，1920×1080 像素、96 采样的单帧约需 11 小时。
-提高 `volume_step_rate` 的精度只会增加耗时，不会增加可见细节。
-
-| 使用场景 | 应采用的方案 |
-| --- | --- |
-| 全盘视角或洲际视角，且要求渲染速度 | Cycles 表面云层，即 alpha 混合壳与烘焙法线。1920×1080 像素下单帧约 45 秒。 |
-| 必须呈现真实体积的云 | EEVEE Next 的 froxel 体积。该方案的渲染成本与光线深度无关，且 `use_volume_custom_range` 参数可将步进范围限制在云层所在的深度区间。 |
-| 穿越云层或俯冲特写 | 有限区域体积，例如 200×200×20 千米的盒体。该盒体的包围盒与厚度处于同一量级，Cycles 可以渲染。该镜头应与全盘镜头分开渲染，再在合成阶段合并。 |
-
-### 决策二：贴图分辨率与显存预算
+### 决策一：贴图分辨率与显存预算
 
 Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素占用 16 字节，因此显存占用为：
 
@@ -44,7 +27,7 @@ Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素�
 两张 24576 像素的贴图合计占用 9.66 GB，会导致 8 GB 显卡显存耗尽。
 完整计算过程见 `references/hardware.md`。
 
-### 决策三：场景尺度
+### 决策二：场景尺度
 
 执行者不应采用“一个 Blender 单位等于一公里”的尺度。
 若采用该尺度，地球半径将达到 6371 个场景单位，超过视口默认的 `clip_end` 值 1000，
@@ -55,7 +38,7 @@ Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素�
 脚本在保存文件之前遍历 `bpy.data.screens` 中的全部三维视图，
 将 `clip_start` 设为 `R * 0.002`、`clip_end` 设为 `R * 40`、`region_3d.view_distance` 设为 `R * 3.2`。
 
-## 二、四个已知缺陷
+## 二、三个已知缺陷
 
 以下四条缺陷均产生“结果看起来不对、但不像程序错误”的现象。
 
@@ -73,12 +56,6 @@ Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素�
 正确做法是从云图烘焙切线空间法线贴图。烘焙时若以累积和实现滑动窗口均值，
 必须在累积和序列前补一个零，否则输出尺寸会比源图少 2r 像素，导致法线与透明度缓慢错位。
 
-**缺陷四：体积密度通过环境贴图查表获得。**
-体积内部的着色点不提供可靠的 UV 坐标，环境贴图查询将返回常量，
-因此密度场会被渲染为均匀圆盘而不具备任何结构。
-正确做法是依据位置计算球面 UV：`u = atan2(y, x) / (2π) + 0.5`，
-`v = atan2(z, sqrt(x² + y²)) / π + 0.5`。
-
 ## 三、执行流程
 
 1. 获取贴图。脚本 `fetch_tex.py` 以 8192×4096 为分块单位向 NASA GIBS 请求并拼接；
@@ -90,12 +67,12 @@ Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素�
 3. 构建地表材质。地表使用 Principled BSDF，海面粗糙度设为 0.16，陆地粗糙度设为 0.92。
    高程数据经“转换为米、仅保留陆地、乘以夸张系数、接入 Bump”四步处理后驱动凹凸。
    夸张系数取 150 左右时地形可见；取 14 时不可见，取 500 时呈现沙雕质感。
-4. 构建大气。大气应使用解析式碰撞参数模型，不应使用体积散射。
+4. 构建大气。大气应使用解析式碰撞参数模型。
    碰撞参数为 `b = r · sqrt(1 − dot(N, V)²)`，
    大气内弦长为 `L = 2·sqrt(max(Ra² − b², 0)) − 2·sqrt(max(R² − b², 0))`，
    发光强度为 `(L / 2Ra · exp(−max(b − R, 0) / H) · k)^p · sunTerm`。
    该材质应构造成 `Mix(Transparent, Emission, fac = glow)`，并且必须将对象的 `visible_shadow` 设为 False。
-5. 构建云层。单层云由 alpha 混合壳、次表面散射与颜色映射构成。
+5. 构建云层。云层由 alpha 混合壳、次表面散射与颜色映射构成。
    颜色映射采用 `base + (white − base) · alpha`，使薄处呈灰蓝、厚处呈纯白。
 6. 构建昼夜控制。天空侧由一个空物体控制，其 `lock_rotation` 设为 `(True, True, False)`，
    仅开放 Z 轴。太阳灯作为该空物体的子对象，局部位置为 `SUN_DIR × 200`，
