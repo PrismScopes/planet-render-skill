@@ -1,115 +1,119 @@
 ---
 name: planet-render
-description: Build photoreal planet/globe renders in Blender from real geodata (NASA GIBS imagery, Terrarium DEM), including texture sourcing at 8K–24K, VRAM budgeting, a single-axis day/night rig, analytic atmosphere, cloud layering, and the Cycles-vs-EEVEE volumetrics decision. Use when producing globe or planetary shots from GIS data, or when an existing planet render looks flat, banded, ghosted, grey, or "like a sticker".
+description: Constructs photorealistic planet and globe renders in Blender from real geospatial data. The workflow covers texture acquisition at 8K-24K from NASA GIBS and AWS Terrarium, VRAM budgeting for the Cycles renderer, a single-axis day/night rig, an analytic atmosphere model, cloud layering, and the choice between Cycles surface clouds and EEVEE volumetric clouds. Apply it when an agent must build or repair a globe shot derived from GIS data, or when an existing planet render appears flat, banded, ghosted, grey, or sticker-like. It does not cover city-scale detail or interactive map browsing.
 ---
 
 # Planet Render
 
-用真实地理数据在 Blender 里做写实地球。核心不是参数，是**三个决定**和**四个坑**。
+本技能用于在 Blender 中依据真实地理数据构建行星尺度的写实镜头。
+执行者应当先完成以下三项决策，再进入构建流程，因为这三项决策决定了后续所有参数。
 
-## 三个决定（先做，再动手）
+## 一、三项前置决策
 
-### 1. 引擎：Cycles 还是要体积云？
+### 决策一：渲染器与云层方案的组合
 
-**行星尺度的体积云在 Cycles 里做不了**，这是算法限制不是配置问题：
+Cycles 渲染器无法在行星尺度上渲染体积云，这是渲染算法的限制，不是参数配置问题。
 
-Cycles 的体积步长按**体积对象的包围盒**推导。地球壳包围盒 ≈ 12.74 单位，
-真实云层厚 7 km → 比例 **1800 : 1**，要分辨需要 ~10⁵ 步，而 `volume_max_steps` 上限 1024。
+Cycles 依据体积对象的包围盒推导采样步长。地球体积壳的包围盒直径约为 12.74 个场景单位，
+真实云层厚度约为 0.007 个场景单位，二者相差约 1800 倍。
+渲染器需要在单条光线上完成约 10 万个采样步，而 `volume_max_steps` 参数的上限为 1024。
+本项目实测得到：320×180 像素、16 采样的测试帧运行 180 秒仍未完成；
+据此推算，1920×1080 像素、96 采样的单帧约需 11 小时。
+提高 `volume_step_rate` 的精度只会增加耗时，不会增加可见细节。
 
-实测：320×180 / 16 spp 单壳体积云 **3 分钟没出帧**；按 5.2×10⁶ 采样/秒外推，
-1080p / 96 spp ≈ **11 小时/帧**。加大 `volume_step_rate` 只会更慢，不会更清楚。
-
-| 需求 | 选择 |
+| 使用场景 | 应采用的方案 |
 | --- | --- |
-| 全盘/洲际镜头，要快 | **Cycles + 表面云**（alpha 壳 + 烘焙法线），6~10 s/帧 @1080p |
-| 真要体积 | **EEVEE Next froxel**：`use_volume_custom_range` 把步进限制在云壳深度段，成本与光线深度无关 |
-| 穿云特写 | 有限区域体积（盒子 200×200×20 km，包围盒与厚度同量级），Cycles 能跑；与全盘镜头分开渲染再合成 |
+| 全盘视角或洲际视角，且要求渲染速度 | Cycles 表面云层，即 alpha 混合壳与烘焙法线。1920×1080 像素下单帧约 45 秒。 |
+| 必须呈现真实体积的云 | EEVEE Next 的 froxel 体积。该方案的渲染成本与光线深度无关，且 `use_volume_custom_range` 参数可将步进范围限制在云层所在的深度区间。 |
+| 穿越云层或俯冲特写 | 有限区域体积，例如 200×200×20 千米的盒体。该盒体的包围盒与厚度处于同一量级，Cycles 可以渲染。该镜头应与全盘镜头分开渲染，再在合成阶段合并。 |
 
-### 2. 显存：先算再拉图
+### 决策二：贴图分辨率与显存预算
 
-Cycles 把任何位深的图都转成 **RGBA float32 = 16 字节/像素**：
+Cycles 渲染器将任意位深的贴图转换为 32 位浮点 RGBA，每像素占用 16 字节，因此显存占用为：
 
-    VRAM(GB) = W × H × 16 / 1e9
+    VRAM(GB) = 宽 × 高 × 16 / 1e9
 
-| 宽度 | 显存 |
+| 贴图宽度 | 显存占用 |
 | --- | --- |
 | 8192 | 0.54 GB |
 | 16384 | 2.15 GB |
-| 24576 | **4.83 GB** |
-| 32768 | 8.59 GB（8 GB 卡放不下单张） |
+| 24576 | 4.83 GB |
+| 32768 | 8.59 GB，8 GB 显卡无法容纳单张贴图 |
 
-现实配置：**昼面 24K + 其余 ≤8K**（约 6.6 GB）。两 24K 就是 9.66 GB，直接爆。
-完整算账见 `references/hardware.md`。
+本项目采用的组合为：昼面贴图 24576 像素，其余贴图不超过 8192 像素，合计约 6.6 GB。
+两张 24576 像素的贴图合计占用 9.66 GB，会导致 8 GB 显卡显存耗尽。
+完整计算过程见 `references/hardware.md`。
 
-### 3. 尺度：1 BU = 1000 km
+### 决策三：场景尺度
 
-不要用"1 BU = 1 km"建场景。地球半径 6371 BU 会超过视口默认 `clip_end=1000`，
-打开文件就是一片灰。用 `unit_km=1000`（半径 6.371 BU），所有长度字面量走 `L(km)=km/unit_km`。
+执行者不应采用“一个 Blender 单位等于一公里”的尺度。
+若采用该尺度，地球半径将达到 6371 个场景单位，超过视口默认的 `clip_end` 值 1000，
+使用者打开文件时会看到空白的灰色视口。
 
-保存前遍历 `bpy.data.screens` 的所有 3D 视图，把 `clip_start=R*0.002`、`clip_end=R*40`、
-`region_3d.view_distance=R*3.2` 写死。
+本项目采用一个 Blender 单位等于 1000 公里，地球半径为 6.371 个场景单位。
+所有长度常量均通过 `L(km) = km / unit_km` 换算。
+脚本在保存文件之前遍历 `bpy.data.screens` 中的全部三维视图，
+将 `clip_start` 设为 `R * 0.002`、`clip_end` 设为 `R * 40`、`region_3d.view_distance` 设为 `R * 3.2`。
 
-## 四个坑（都会让结果"看起来不对"，且都不像 bug）
+## 二、四个已知缺陷
 
-### 坑 1：大气的点乘对象
+以下四条缺陷均产生“结果看起来不对、但不像程序错误”的现象。
 
-想要"太阳方向"做昼夜遮罩，正确恒等式是：
+**缺陷一：昼夜遮罩使用了错误的点乘对象。**
+正确的关系为 `dot(Rᵀû, SUN_DIR) = dot(û, R·SUN_DIR) = dot(法线, 世界太阳方向)`。
+若执行者将着色点的空物体空间坐标归一化后与表面法线直接点乘，得到的是该点相对旋转轴的转角。
+该值沿旋转轴恒为正一、在反方向恒为负一，因此会在球面上形成一条竖直亮带，两侧发暗。
 
-    dot( normalize(TexCoord.Object(控制空物体)), SUN_DIR )
-      = dot( Rᵀû , SUN_DIR ) = dot( û , R·SUN_DIR ) = dot( 法线 , 世界太阳方向 )
+**缺陷二：同一张云图被叠加于多个高度。**
+若执行者将同一张云图放置于多个半径并施加微小的 UV 偏移，观者会将其识别为同一图案的多次复制。
+若需真实的层间视差，每一层必须使用独立的云图，成本按层数线性增长。本项目采用单层云。
 
-**不能**写成 `dot(法线, normalize(TexCoord.Object(...)))` = `û · Rᵀû`。
-后者表示"该点相对旋转轴转了多少"，沿轴恒 +1、反向恒 −1 ——
-会在球面上画出一条**竖直亮带**，两侧发暗，看起来像"昼夜控制坏了"。
+**缺陷三：云层顶部的起伏由 Bump 节点生成。**
+`ShaderNodeBump` 节点的 Height 输入参与屏幕空间微分，在 8192 像素的云图上会产生地形质感的假立体。
+正确做法是从云图烘焙切线空间法线贴图。烘焙时若以累积和实现滑动窗口均值，
+必须在累积和序列前补一个零，否则输出尺寸会比源图少 2r 像素，导致法线与透明度缓慢错位。
 
-### 坑 2：多层同图云 = 重影
+**缺陷四：体积密度通过环境贴图查表获得。**
+体积内部的着色点不提供可靠的 UV 坐标，环境贴图查询将返回常量，
+因此密度场会被渲染为均匀圆盘而不具备任何结构。
+正确做法是依据位置计算球面 UV：`u = atan2(y, x) / (2π) + 0.5`，
+`v = atan2(z, sqrt(x² + y²)) / π + 0.5`。
 
-同一张云图叠在 2~4 个不同半径上当视差，内容相关性 100%，
-眼睛读成"同一图案复制多份"，边缘尤其难看。要么每层换完全不同的云图（成本×N），要么只做一层。
+## 三、执行流程
 
-### 坑 3：Bump 节点做云顶 = 雪山
+1. 获取贴图。脚本 `fetch_tex.py` 以 8192×4096 为分块单位向 NASA GIBS 请求并拼接；
+   该服务单次请求的上限为 8192×4096，请求 32768 会返回错误。
+   脚本 `fetch_dem.py` 拼接 AWS Terrarium 的全球高程；
+   脚本 `bake_cloud_normal.py` 从云图烘焙法线。
+2. 校验 UV。`bpy.ops.mesh.primitive_uv_sphere_add` 生成的 UV 已符合等经纬约定
+   `u = (lon + 180) / 360`、`v = (lat + 90) / 180`，本项目实测拟合残差为零，贴图可直接使用。
+3. 构建地表材质。地表使用 Principled BSDF，海面粗糙度设为 0.16，陆地粗糙度设为 0.92。
+   高程数据经“转换为米、仅保留陆地、乘以夸张系数、接入 Bump”四步处理后驱动凹凸。
+   夸张系数取 150 左右时地形可见；取 14 时不可见，取 500 时呈现沙雕质感。
+4. 构建大气。大气应使用解析式碰撞参数模型，不应使用体积散射。
+   碰撞参数为 `b = r · sqrt(1 − dot(N, V)²)`，
+   大气内弦长为 `L = 2·sqrt(max(Ra² − b², 0)) − 2·sqrt(max(R² − b², 0))`，
+   发光强度为 `(L / 2Ra · exp(−max(b − R, 0) / H) · k)^p · sunTerm`。
+   该材质应构造成 `Mix(Transparent, Emission, fac = glow)`，并且必须将对象的 `visible_shadow` 设为 False。
+5. 构建云层。单层云由 alpha 混合壳、次表面散射与颜色映射构成。
+   颜色映射采用 `base + (white − base) · alpha`，使薄处呈灰蓝、厚处呈纯白。
+6. 构建昼夜控制。天空侧由一个空物体控制，其 `lock_rotation` 设为 `(True, True, False)`，
+   仅开放 Z 轴。太阳灯作为该空物体的子对象，局部位置为 `SUN_DIR × 200`，
+   局部朝向通过 `SUN_DIR.to_track_quat("Z", "Y")` 设定。
 
-`ShaderNodeBump` 的 Height 是**屏幕空间微分**，在 8K 云图上被放大成地形质感。
-正解是**从云图烘焙切线空间法线**（numpy：盒滤波去噪 → 梯度 → 归一化 → PNG），
-用 `Normal Map` 节点驱动。烘焙时 cumsum 滑窗要前面补 0，
-否则输出会比源图小 2×r 像素（曾得到 8189×4093 vs 8192×4096），二者缓慢错位。
+## 四、校验方法
 
-### 坑 4：体积密度不能用环境贴图查表
+渲染成本较高，执行者应使用数值校验代替视觉判断。以下四项校验均可由脚本完成：
 
-`TexEnvironment` 接归一化位置去查云图，密度场渲染出来是一个**均匀圆盘**（没有结构）。
-体积里要用位置算球面 UV：`u = atan2(y,x)/2π + 0.5`、`v = atan2(z, √(x²+y²))/π + 0.5`。
+1. 太阳方向。在若干采样方向上比较 `dot(Rᵀû, SUN_DIR)` 与太阳灯的实际方位，误差应为零。
+2. 旋转角度。逐帧比较 `obj.matrix_world` 的欧拉角与控制空物体的 Z 轴角度。
+3. 贴图尺寸。比较 `bpy.data.images[name].size` 与源图尺寸，烘焙法线贴图最易出现一至三像素的偏差。
+4. 显存占用。在下载贴图之前依据 `宽 × 高 × 16` 完成计算，不依赖显存耗尽后的报错。
 
-## 流程
+执行者应将上述结果写入 JSON 文件后比对，该方式的耗时比截图比对低两个数量级。
 
-1. **贴图**：`fetch_tex.py` 从 NASA GIBS 分块拉图（单次 WMS 上限 8192×4096，32768 直接报错）；
-   `fetch_dem.py` 拼 Terrarium z6 高程；`derive_tex.py` 按预算降采样；
-   `bake_cloud_normal.py` 烘云法线。
-2. **UV**：`primitive_uv_sphere_add` 生成的 UV 恰好是等经纬
-   `u=(lon+180)/360, v=(lat+90)/180`（实测拟合残差 0.0），贴图可直接用。
-3. **地表**：Principled；海面 roughness 0.16 / 陆地 0.92；
-   高程 → 米 → 只留陆地 → ×倍率 → Bump。`dem_exag` **150 左右**才看得出地形
-   （14 完全看不出来，500 像沙雕）。
-4. **大气**：解析式碰撞参数模型，别用体积。
-   `b = r·√(1−dot(N,V)²)`，`L = 2√(max(Ra²−b²,0)) − 2√(max(R²−b²,0))`，
-   `glow = (L/2Ra · exp(−max(b−R,0)/H) · k)^p · sunTerm`。
-   材质 = `Mix(Transparent, Emission, fac=glow)`，且 `ob.visible_shadow = False`。
-5. **云**：单层 alpha 壳 + SSS + 颜色随不透明度（`base + (white−base)·alpha`，薄处灰蓝厚处白）。
-6. **昼夜**：一个空物体，`lock_rotation=(True,True,False)` 只放开 Z；
-   太阳灯挂在它下面，局部位置 `SUN_DIR×200`、局部朝向 track 到 `SUN_DIR`。
+## 五、参考文件
 
-## 验证：用数字，不要用眼看
-
-渲染很贵，判断"对不对"要靠数值：
-
-- **太阳点乘**：在若干采样方向比较 `dot(Rᵀû, SUN_DIR)` 与灯的真实方位，误差应为 0.000000
-- **旋转**：`obj.matrix_world` 的欧拉角在各帧应等于空物体的 Z 角
-- **贴图尺寸**：`img.size` 必须与源图一致（烘焙法线最容易差 1~2px）
-- **显存**：先算 `W×H×16`，再决定文件名，不要等 OOM
-
-把结果 dump 成 JSON 比对，比截图快两个数量级。
-
-## 参考
-
-- `references/gotchas.md` — 四个坑的完整复现数据与代码
-- `references/hardware.md` — 显存与算力账单、显卡选择
-- `references/sources.md` — 数据源端点、分辨率、许可
+- `references/gotchas.md`：四个缺陷的完整复现数据与代码。
+- `references/hardware.md`：显存与算力的计算过程、显卡选型建议。
+- `references/sources.md`：数据源端点、分辨率、许可条件与已知不可用的端点。
