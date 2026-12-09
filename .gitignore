@@ -4,9 +4,13 @@ out/
 *.blend
 *.blend1
 *.blend2
+
+# 渲染输出（docs 下的参考图除外）
 *.png
 !docs/preview.png
-!docs/preview.jpg
+!docs/cloud-detail.png
+!docs/limb.png
+!docs/terrain.png
 
 # 本机配置
 config.json
